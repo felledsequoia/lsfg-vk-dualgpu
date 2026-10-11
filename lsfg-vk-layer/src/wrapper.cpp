@@ -164,8 +164,9 @@ InstanceWrapper::InstanceWrapper(
     const vk::detail::DispatchLoaderDynamic& dld,
     const vk::Device& device,
     const vk::PhysicalDevice& physdev,
-    const utils::Configuration& config
-) : m_dld(dld), m_device(device), m_physdev(physdev) {
+    const utils::Configuration& config,
+    vk::Queue layerQueue
+) : m_dld(dld), m_device(device), m_physdev(physdev), m_layerQueue(layerQueue) {
     // Check for cross-GPU mode
     const std::string renderDeviceId{identifyDevice(dld, physdev)};
     const auto fgDeviceId{requestedFrameGenerationGpu()};
@@ -942,7 +943,7 @@ void ContextWrapper::acquire(
 
 void ContextWrapper::dispatchCross(
     const vk::CommandBuffer& cmdbuf,
-    const vk::Queue& queue,
+    const vk::Queue& gameQueue,
     const vk::Image& swapchainImage,
     std::vector<vk::Semaphore> waitSemaphores,
     uint32_t imagesToInsert
@@ -950,6 +951,9 @@ void ContextWrapper::dispatchCross(
     const auto& instance{this->m_instance.get()};
     const auto& bridge{*instance.m_bridge};
     auto& cross{*this->m_cross};
+    // Submit on the layer's own queue when there is one: the waits for the other GPU
+    // must not stall the game's queue.
+    const vk::Queue queue{instance.m_layerQueue ? instance.m_layerQueue : gameQueue};
 
     auto& slot{cross.uploads.at(cross.uploadIndex)};
     cross.uploadIndex = (cross.uploadIndex + 1) % UPLOAD_SLOTS;
@@ -1131,7 +1135,7 @@ void ContextWrapper::dispatchCross(
 
 void ContextWrapper::acquireCross(
     const vk::CommandBuffer& cmdbuf,
-    const vk::Queue& queue,
+    const vk::Queue& gameQueue,
     const vk::Image& swapchainImage,
     std::vector<vk::Semaphore> waitSemaphores,
     std::vector<vk::Semaphore> signalSemaphores
@@ -1139,6 +1143,9 @@ void ContextWrapper::acquireCross(
     const auto& instance{this->m_instance.get()};
     const auto& bridge{*instance.m_bridge};
     auto& cross{*this->m_cross};
+    // Submit on the layer's own queue when there is one: the waits for the other GPU
+    // must not stall the game's queue.
+    const vk::Queue queue{instance.m_layerQueue ? instance.m_layerQueue : gameQueue};
 
     auto& slot{cross.downloads.at(cross.downloadIndex)};
     cross.downloadIndex = (cross.downloadIndex + 1) % DOWNLOAD_SLOTS;

@@ -43,6 +43,10 @@ Changes are limited to `lsfg-vk-layer/src/wrapper.{cpp,hpp}` and
    8 download slots); a fence is only waited on when a slot is reused before its
    transfer has finished. The game's present thread spends about 0.6 ms per real
    frame in the layer (vkcube, 4x), against 0.3 ms upstream.
+6. The render-GPU side of the transfers runs on a dedicated queue that the layer
+   adds to the game's device (graphics family). Waits for the frame generation
+   GPU therefore never stall the game's own graphics queue. If the family has no
+   free queue, the layer falls back to the game's queue.
 
 ### Bandwidth
 
@@ -66,14 +70,14 @@ nvidia-smi --query-gpu=index,pci.bus_id,pcie.link.gen.max,pcie.link.width.curren
 
 ## Build and install (Arch Linux)
 
-The package replaces the AUR `lsfg-vk` package (same name, `pkgrel=4`):
+The package replaces the AUR `lsfg-vk` package (same name, `pkgrel=5`):
 
 ```sh
 cd packaging/arch
 makepkg -f --nocheck
-sudo pacman -U lsfg-vk-2.0.0-4-x86_64.pkg.tar.zst
+sudo pacman -U lsfg-vk-2.0.0-5-x86_64.pkg.tar.zst
 # optional, for 32-bit games:
-sudo pacman -U lib32-lsfg-vk-2.0.0-4-x86_64.pkg.tar.zst
+sudo pacman -U lib32-lsfg-vk-2.0.0-5-x86_64.pkg.tar.zst
 ```
 
 `paru -Syu` replaces this build when the AUR package updates. Add
@@ -118,4 +122,6 @@ Checks done on vkcube (2x/4x/8x):
   (RMSE distance matrix).
 
 Not tested yet: full-screen 1440p benchmarks. TLOU Part II Remastered runs
-under Proton with cross-GPU mode active (v1, CPU-synchronised transfers).
+under Proton with cross-GPU mode active. Same spot, 4x: upstream single-GPU
+37.8 real / 151 total fps (render GPU 94% busy); v1 ~25 / 100; v2 23.4 / 94
+(render GPU ~60% busy, game queue stalled by cross-GPU waits).

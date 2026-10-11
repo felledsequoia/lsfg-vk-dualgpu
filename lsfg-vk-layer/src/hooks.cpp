@@ -275,6 +275,60 @@ layer::Device::Device(
         info.pNext = &timelineFeatures;
     }
 
+    // Cross-GPU frame generation: request one extra queue in the graphics family, so
+    // the layer's transfers (which wait for the other GPU) never block the game's queue.
+    std::vector<VkDeviceQueueCreateInfo> queueInfos;
+    std::vector<std::vector<float>> queuePriorities;
+    std::optional<std::pair<uint32_t, uint32_t>> transferQueue; // family, index
+    if (layer::requestedFrameGenerationGpu().has_value() && info.pQueueCreateInfos) {
+        const vk::PhysicalDevice physicalDevice{physdev};
+        const auto families{physicalDevice.getQueueFamilyProperties(instanceHook.dld())};
+        const uint32_t graphicsFamily{vkhelper::findQueueFamilyIndex(
+            instanceHook.dld(),
+            physicalDevice,
+            vk::QueueFlagBits::eGraphics,
+            false
+        )};
+
+        queueInfos.assign(info.pQueueCreateInfos,
+            info.pQueueCreateInfos + info.queueCreateInfoCount);
+        queuePriorities.reserve(queueInfos.size() + 1); // Keeps .data() pointers stable
+
+        bool hasGraphicsFamily{false};
+        for (auto& queueInfo : queueInfos) {
+            if (queueInfo.queueFamilyIndex != graphicsFamily)
+                continue;
+            hasGraphicsFamily = true;
+            if (queueInfo.flags != 0 || queueInfo.queueCount >= families.at(graphicsFamily).queueCount)
+                break; // Protected queues or no queue left: use the game's queue instead
+
+            auto& priorities{queuePriorities.emplace_back(
+                queueInfo.pQueuePriorities,
+                queueInfo.pQueuePriorities + queueInfo.queueCount
+            )};
+            priorities.push_back(1.0F);
+            transferQueue = { graphicsFamily, queueInfo.queueCount };
+            queueInfo.queueCount++;
+            queueInfo.pQueuePriorities = priorities.data();
+            break;
+        }
+        if (!hasGraphicsFamily) {
+            auto& priorities{queuePriorities.emplace_back(1, 1.0F)};
+            queueInfos.push_back(VkDeviceQueueCreateInfo{
+                .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                .queueFamilyIndex = graphicsFamily,
+                .queueCount = 1,
+                .pQueuePriorities = priorities.data()
+            });
+            transferQueue = { graphicsFamily, 0 };
+        }
+
+        if (transferQueue.has_value()) {
+            info.queueCreateInfoCount = static_cast<uint32_t>(queueInfos.size());
+            info.pQueueCreateInfos = queueInfos.data();
+        }
+    }
+
     // Create the device
     const auto result{createFunc(physdev, &info, alloc, device)};
     if (result != VK_SUCCESS) {
@@ -301,12 +355,26 @@ layer::Device::Device(
         true
     );
 
+    // Fetch the layer's own transfer queue (cross-GPU mode)
+    vk::Queue layerQueue{};
+    if (transferQueue.has_value()) {
+        VkQueue queue{VK_NULL_HANDLE};
+        this->m_dld.vkGetDeviceQueue(*device, transferQueue->first, transferQueue->second, &queue);
+        if (queue != VK_NULL_HANDLE) {
+            loaderData(*device, queue);
+            layerQueue = vk::Queue(queue);
+            LOG(Info) << "Using a dedicated queue (family " << transferQueue->first
+                << ", index " << transferQueue->second << ") for cross-GPU transfers";
+        }
+    }
+
     // Create lsfg-vk pipeline holder
     this->m_lsfgvkInstance = std::make_unique<InstanceWrapper>(
         this->m_dld,
         this->m_device,
         this->m_physdev,
-        layerHook.configuration()
+        layerHook.configuration(),
+        layerQueue
     );
 }
 

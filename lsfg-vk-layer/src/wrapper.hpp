@@ -56,7 +56,8 @@ namespace lsfgvk::layer {
             const vk::detail::DispatchLoaderDynamic& dld,
             const vk::Device& device,
             const vk::PhysicalDevice& physdev,
-            const utils::Configuration& config
+            const utils::Configuration& config,
+            vk::Queue layerQueue = {}
         );
 
         ///
@@ -87,6 +88,7 @@ namespace lsfgvk::layer {
         std::string m_fgDeviceId;
         BridgeDevice* m_bridge{nullptr}; // Intentionally leaked (like the lsfg-vk instance)
         vk::DeviceSize m_hostAlignment{4096};
+        vk::Queue m_layerQueue; // Dedicated render device queue for cross-GPU transfers
     };
 
     ///
