@@ -444,6 +444,10 @@ namespace {
         uint64_t real{0};
         uint64_t generated{0};
         double busySeconds{0.0}; // Time spent inside dispatch()/acquire()
+        double acquireSeconds{0.0}; // Time spent in vkAcquireNextImageKHR (layer)
+        double presentSeconds{0.0}; // Time spent in vkQueuePresentKHR (driver)
+        double gameSeconds{0.0}; // Time between present calls (game)
+        std::chrono::steady_clock::time_point lastPresentEnd{};
 
         void tick(bool isReal, double callSeconds) {
             if (!this->enabled)
@@ -461,16 +465,48 @@ namespace {
                 << std::setprecision(2)
                 << (this->real ? (this->busySeconds * 1000.0 / static_cast<double>(this->real)) : 0.0)
                 << " ms in layer per real frame";
+            if (this->real) {
+                const double perReal{1000.0 / static_cast<double>(this->real)};
+                LOG(Info) << "Stats: per real frame: game " << std::fixed << std::setprecision(2)
+                    << (this->gameSeconds * perReal) << " ms, acquire "
+                    << (this->acquireSeconds * perReal) << " ms, driver present "
+                    << (this->presentSeconds * perReal) << " ms";
+            }
             this->start = now;
             this->real = 0;
             this->generated = 0;
             this->busySeconds = 0.0;
+            this->acquireSeconds = 0.0;
+            this->presentSeconds = 0.0;
+            this->gameSeconds = 0.0;
         }
     };
     FrameStats& frameStats() {
         static FrameStats stats;
         return stats;
     }
+}
+
+void layer::recordAcquireTime(double seconds) {
+    frameStats().acquireSeconds += seconds;
+}
+
+void layer::recordPresentTime(double seconds) {
+    frameStats().presentSeconds += seconds;
+}
+
+void layer::recordPresentCall(bool begin) {
+    auto& stats{frameStats()};
+    const auto now{std::chrono::steady_clock::now()};
+    if (begin) {
+        if (stats.lastPresentEnd.time_since_epoch().count() != 0)
+            stats.gameSeconds += std::chrono::duration<double>(now - stats.lastPresentEnd).count();
+    } else {
+        stats.lastPresentEnd = now;
+    }
+}
+
+namespace {
 
     /// Optional debug dump (LSFGVK_DUMP_DIR=<dir>): write a host frame as a PPM image
     void dumpFrame(const void* rgba, vk::Extent2D extent, const std::string& name) {

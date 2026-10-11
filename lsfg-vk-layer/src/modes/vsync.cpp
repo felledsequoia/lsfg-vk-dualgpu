@@ -2,10 +2,12 @@
 
 #include "vsync.hpp"
 #include "../hooks.hpp"
+#include "../wrapper.hpp"
 
 #include "lsfg-vk-helper/vkhelper.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -147,6 +149,13 @@ VkResult VsyncSwapchain::QueuePresentKHR(
     const auto& deviceHook{this->m_device.get()};
 
     const auto& profile{layerHook.profile()};
+    layer::recordPresentCall(true);
+    const auto timed = [](auto&& fn) {
+        const auto t0{std::chrono::steady_clock::now()};
+        auto r{fn()};
+        return std::pair{std::move(r), std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t0).count()};
+    };
 
     if (status == VK_ERROR_OUT_OF_DATE_KHR) {
         this->resizeInnerSyncPasses(profile.multiplier - 1);
@@ -188,13 +197,16 @@ VkResult VsyncSwapchain::QueuePresentKHR(
         const auto& innerSyncPass{syncPass.innerSyncPasses.at(i)};
 
         // Acquire swapchain image
-        const auto acquireResult{deviceHook.device().acquireNextImageKHR(
-           this->m_swapchain,
-           UINT64_MAX,
-           *innerSyncPass.acquireSemaphore,
-           nullptr,
-           deviceHook.dld()
-        )};
+        const auto [acquireResult, acquireTime]{timed([&]() {
+            return deviceHook.device().acquireNextImageKHR(
+               this->m_swapchain,
+               UINT64_MAX,
+               *innerSyncPass.acquireSemaphore,
+               nullptr,
+               deviceHook.dld()
+            );
+        })};
+        layer::recordAcquireTime(acquireTime);
 
         // Copy generated frame into swapchain image
         const auto& swapchainImage{this->m_swapchainImages.at(acquireResult.value)};
@@ -223,7 +235,8 @@ VkResult VsyncSwapchain::QueuePresentKHR(
             .pSwapchains = presentInfo->pSwapchains,
             .pImageIndices = &acquireResult.value
         };
-        const auto result{fetchFunc(queue, &presentInfo2)};
+        const auto [result, presentTime]{timed([&]() { return fetchFunc(queue, &presentInfo2); })};
+        layer::recordPresentTime(presentTime);
         if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
             throw vk::SystemError(result, vk::errorCategory());
         }
@@ -239,7 +252,9 @@ VkResult VsyncSwapchain::QueuePresentKHR(
         .pSwapchains = presentInfo->pSwapchains,
         .pImageIndices = presentInfo->pImageIndices
     };
-    const auto result{fetchFunc(queue, &presentInfo2)};
+    const auto [result, presentTime]{timed([&]() { return fetchFunc(queue, &presentInfo2); })};
+    layer::recordPresentTime(presentTime);
+    layer::recordPresentCall(false);
     if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
         throw vk::SystemError(result, vk::errorCategory());
     }

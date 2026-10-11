@@ -15,7 +15,8 @@ one GPU and Lossless Scaling frame generation runs on a second GPU.
   the game renders on, for example `LSFGVK_FG_GPU=0000:0a:00.0`. If it is
   unset, or names the render GPU, the layer behaves exactly like upstream.
 - `LSFGVK_STATS=1`: log real, generated and total frames per second, and the
-  time spent in the layer per real frame, every 2 s.
+  time spent in the layer per real frame, every 2 s. A second line splits each
+  real frame into game time, vkAcquireNextImageKHR time and driver present time.
 - `LSFGVK_DUMP_DIR=<dir>`: in cross-GPU mode, write real frames 119 and 120
   and the generated frames between them as PPM images (debugging).
 
@@ -70,14 +71,14 @@ nvidia-smi --query-gpu=index,pci.bus_id,pcie.link.gen.max,pcie.link.width.curren
 
 ## Build and install (Arch Linux)
 
-The package replaces the AUR `lsfg-vk` package (same name, `pkgrel=5`):
+The package replaces the AUR `lsfg-vk` package (same name, `pkgrel=6`):
 
 ```sh
 cd packaging/arch
 makepkg -f --nocheck
-sudo pacman -U lsfg-vk-2.0.0-5-x86_64.pkg.tar.zst
+sudo pacman -U lsfg-vk-2.0.0-6-x86_64.pkg.tar.zst
 # optional, for 32-bit games:
-sudo pacman -U lib32-lsfg-vk-2.0.0-5-x86_64.pkg.tar.zst
+sudo pacman -U lib32-lsfg-vk-2.0.0-6-x86_64.pkg.tar.zst
 ```
 
 `paru -Syu` replaces this build when the AUR package updates. Add

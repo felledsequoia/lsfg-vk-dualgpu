@@ -25,6 +25,11 @@ namespace lsfgvk::layer {
     ///
     std::optional<std::string> requestedFrameGenerationGpu();
 
+    /// Timing for LSFGVK_STATS (present thread only)
+    void recordAcquireTime(double seconds);
+    void recordPresentTime(double seconds);
+    void recordPresentCall(bool begin);
+
     ///
     /// Vulkan device on the frame generation GPU, used to move frames between GPUs
     /// (only exists in cross-GPU mode).
