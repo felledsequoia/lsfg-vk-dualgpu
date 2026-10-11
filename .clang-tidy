@@ -1,0 +1,30 @@
+UseColor: true
+Checks:
+# Usually, we keep all checks enabled
+- "bugprone-*"
+- "clang-analyzer-core-*"
+- "clang-analyzer-cplusplus-*"
+- "cppcoreguidelines-*"
+- "misc-*"
+- "modernize-*"
+- "performance-*"
+- "portability-*"
+- "readability-*"
+# Some checks related purely to code-style are disabled
+- -modernize-use-designated-initializers
+- -modernize-use-trailing-return-type
+- -modernize-deprecated-headers
+- -readability-function-cognitive-complexity
+- -readability-math-missing-parentheses
+- -readability-braces-around-statements
+- -readability-implicit-bool-conversion
+- -readability-identifier-length
+- -readability-named-parameter
+- -readability-magic-numbers
+- -cppcoreguidelines-avoid-magic-numbers
+- -cppcoreguidelines-macro-usage
+- -bugprone-easily-swappable-parameters
+- -portability-avoid-pragma-once
+# WARNING: Checking for unchecked optional access nearly doubles the compile time.
+# This check is disabled by default, but should be enabled occasionally.
+- -bugprone-unchecked-optional-access

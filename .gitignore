@@ -1,0 +1,33 @@
+# CMake build files
+/build
+/build_x86
+/build-*
+
+# Distribution build files
+/build-flatpak
+/build-podman
+
+# Arch packaging outputs (makepkg)
+/packaging/arch/src/
+/packaging/arch/pkg/
+/packaging/arch/lsfg-vk/
+/packaging/arch/*.pkg.tar.*
+/packaging/arch/*.log
+
+# Test output (frame dumps, logs)
+/lsfg-test/
+*.ppm
+
+# IDEs
+/.zed
+/.vscode
+/.idea
+
+# Various LSPs and tools
+/.clangd
+/.cache
+/.ccls
+compile_commands.json
+
+# Proprietary Lossless Scaling DLL: never commit it
+*.dll

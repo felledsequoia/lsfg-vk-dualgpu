@@ -1,0 +1,7 @@
+InheritParentConfig: true
+Checks:
+# Inotify requires C-style memory access
+- -cppcoreguidelines-pro-bounds-pointer-arithmetic
+# TOML++ has safe container access operators
+CheckOptions:
+  cppcoreguidelines-pro-bounds-avoid-unchecked-container-access.ExcludeClasses: "toml::table"

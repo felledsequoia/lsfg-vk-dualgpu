@@ -1,0 +1,11 @@
+InheritParentConfig: true
+Checks:
+# Vulkan requires the use of reinterpret/const casts in many places
+- -cppcoreguidelines-pro-type-reinterpret-cast
+- -cppcoreguidelines-pro-type-const-cast
+# Vulkan layers often require C-style memory access
+- -cppcoreguidelines-pro-bounds-pointer-arithmetic
+- -cppcoreguidelines-pro-type-union-access
+# Due to derived classes, protected members are used for convenience
+- -cppcoreguidelines-non-private-member-variables-in-classes
+- -misc-non-private-member-variables-in-classes

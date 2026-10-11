@@ -1,0 +1,6 @@
+InheritParentConfig: true
+Checks:
+# Pointer arithmetic is used plenty for parsing cli arguments
+- -cppcoreguidelines-pro-bounds-pointer-arithmetic
+# Getopt has broken IWYU
+- -misc-include-cleaner

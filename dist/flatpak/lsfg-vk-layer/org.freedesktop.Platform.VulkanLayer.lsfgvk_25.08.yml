@@ -1,0 +1,31 @@
+id: org.freedesktop.Platform.VulkanLayer.lsfgvk
+default-branch: master
+
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+branch: '25.08'
+build-extension: true
+
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.llvm21
+
+build-options:
+  prefix: /usr/lib/extensions/vulkan/lsfgvk
+  append-path: /usr/lib/sdk/llvm21/bin
+  prepend-ld-library-path: /usr/lib/sdk/llvm21/lib
+
+modules:
+  - name: lsfg-vk
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=Release
+      - -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON
+      - -DCMAKE_CXX_COMPILER=clang++
+      - -DLSFGVK_BUILD_LAYER=ON
+      - -DLSFGVK_BUILD_UI=OFF
+      - -DLSFGVK_BUILD_CLI=OFF
+      - -DLSFGVK_LAYER_LIBRARY_PATH=/usr/lib/extensions/vulkan/lsfgvk/lib/liblsfg-vk-layer.so
+    sources:
+      - type: dir
+        path: ../../..
