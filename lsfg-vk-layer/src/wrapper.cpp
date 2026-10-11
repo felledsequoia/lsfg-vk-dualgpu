@@ -442,11 +442,13 @@ namespace {
         std::chrono::steady_clock::time_point start{std::chrono::steady_clock::now()};
         uint64_t real{0};
         uint64_t generated{0};
+        double busySeconds{0.0}; // Time spent inside dispatch()/acquire()
 
-        void tick(bool isReal) {
+        void tick(bool isReal, double callSeconds) {
             if (!this->enabled)
                 return;
             (isReal ? this->real : this->generated)++;
+            this->busySeconds += callSeconds;
             const auto now{std::chrono::steady_clock::now()};
             const double secs{std::chrono::duration<double>(now - this->start).count()};
             if (secs < 2.0)
@@ -454,10 +456,14 @@ namespace {
             LOG(Info) << "Stats: " << std::fixed << std::setprecision(1)
                 << (static_cast<double>(this->real) / secs) << " real fps, "
                 << (static_cast<double>(this->generated) / secs) << " generated fps, "
-                << (static_cast<double>(this->real + this->generated) / secs) << " total fps";
+                << (static_cast<double>(this->real + this->generated) / secs) << " total fps, "
+                << std::setprecision(2)
+                << (this->real ? (this->busySeconds * 1000.0 / static_cast<double>(this->real)) : 0.0)
+                << " ms in layer per real frame";
             this->start = now;
             this->real = 0;
             this->generated = 0;
+            this->busySeconds = 0.0;
         }
     };
     FrameStats& frameStats() {
@@ -477,6 +483,70 @@ namespace {
         for (size_t i = 0; i < count; i++)
             file.write(reinterpret_cast<const char*>(pixels + (i * 4)), 3);
         LOG(Info) << "Dumped frame " << name;
+    }
+
+    /// Create a binary semaphore that can be exported/imported as a SYNC_FD
+    vk::UniqueSemaphore createSyncFdSemaphore(
+        const vk::detail::DispatchLoaderDynamic& dld,
+        const vk::Device& device
+    ) {
+        const vk::ExportSemaphoreCreateInfo exportInfo{
+            .handleTypes = vk::ExternalSemaphoreHandleTypeFlagBits::eSyncFd
+        };
+        return device.createSemaphoreUnique(
+            {
+                .pNext = &exportInfo
+            },
+            nullptr,
+            dld
+        );
+    }
+
+    ///
+    /// Move the pending signal of a binary semaphore on one device to a binary
+    /// semaphore on another device (SYNC_FD export + temporary import).
+    ///
+    /// Must be called after the signal operation has been submitted. Exporting resets
+    /// the source semaphore; the destination semaphore returns to its permanent
+    /// (unsignaled) payload once a wait on it completes.
+    ///
+    void transferSemaphore(
+        const vk::detail::DispatchLoaderDynamic& srcDld,
+        const vk::Device& srcDevice,
+        const vk::Semaphore& srcSemaphore,
+        const vk::detail::DispatchLoaderDynamic& dstDld,
+        const vk::Device& dstDevice,
+        const vk::Semaphore& dstSemaphore
+    ) {
+        const int fd{srcDevice.getSemaphoreFdKHR(
+            {
+                .semaphore = srcSemaphore,
+                .handleType = vk::ExternalSemaphoreHandleTypeFlagBits::eSyncFd
+            },
+            srcDld
+        )};
+        dstDevice.importSemaphoreFdKHR(
+            {
+                .semaphore = dstSemaphore,
+                .flags = vk::SemaphoreImportFlagBits::eTemporary,
+                .handleType = vk::ExternalSemaphoreHandleTypeFlagBits::eSyncFd,
+                .fd = fd // Ownership moves to the implementation (-1 = already signaled)
+            },
+            dstDld
+        );
+    }
+
+    /// Wait for and reset a fence, if it is pending
+    void waitIfPending(
+        const vk::detail::DispatchLoaderDynamic& dld,
+        const vk::Device& device,
+        const vk::Fence& fence,
+        bool& pending
+    ) {
+        if (!pending)
+            return;
+        waitAndReset(dld, device, fence);
+        pending = false;
     }
 }
 
@@ -560,28 +630,30 @@ ContextWrapper::ContextWrapper(
     const vk::DeviceSize frameSize{static_cast<vk::DeviceSize>(width) * height * 4};
 
     auto state{std::make_unique<CrossState>()};
-    state->upload = createHostBuffer(instance, instance.m_dld, instance.m_device,
-        instance.m_physdev, bridge, instance.m_hostAlignment, frameSize);
-    for (auto& download : state->download) {
-        download = createHostBuffer(instance, instance.m_dld, instance.m_device,
+    for (auto& slot : state->uploads) {
+        slot.buffer = createHostBuffer(instance, instance.m_dld, instance.m_device,
             instance.m_physdev, bridge, instance.m_hostAlignment, frameSize);
+        slot.renderDone = createSyncFdSemaphore(instance.m_dld, instance.m_device);
+        slot.bridgeWait = createSyncFdSemaphore(bridge.dld, bridge.device);
+        slot.bridgeCmdbuf = vkhelper::createCommandBuffer(bridge.dld, bridge.device,
+            bridge.commandPool);
+        slot.bridgeFence = vkhelper::createFence(bridge.dld, bridge.device);
+    }
+    for (auto& slot : state->downloads) {
+        slot.buffer = createHostBuffer(instance, instance.m_dld, instance.m_device,
+            instance.m_physdev, bridge, instance.m_hostAlignment, frameSize);
+        slot.bridgeDone = createSyncFdSemaphore(bridge.dld, bridge.device);
+        slot.renderWait = createSyncFdSemaphore(instance.m_dld, instance.m_device);
+        slot.bridgeCmdbuf = vkhelper::createCommandBuffer(bridge.dld, bridge.device,
+            bridge.commandPool);
+        slot.bridgeFence = vkhelper::createFence(bridge.dld, bridge.device);
+        slot.renderFence = vkhelper::createFence(instance.m_dld, instance.m_device);
     }
 
     state->uploadImage = createLocalImage(instance.m_dld, instance.m_device,
         instance.m_physdev, this->m_extent);
     state->downloadImage = createLocalImage(instance.m_dld, instance.m_device,
         instance.m_physdev, this->m_extent);
-    state->uploadFence = vkhelper::createFence(instance.m_dld, instance.m_device);
-    for (auto& fence : state->downloadFences) {
-        fence = vkhelper::createFence(instance.m_dld, instance.m_device);
-    }
-
-    state->uploadCmdbuf = vkhelper::createCommandBuffer(bridge.dld, bridge.device,
-        bridge.commandPool);
-    state->downloadCmdbuf = vkhelper::createCommandBuffer(bridge.dld, bridge.device,
-        bridge.commandPool);
-    state->bridgeUploadFence = vkhelper::createFence(bridge.dld, bridge.device);
-    state->bridgeDownloadFence = vkhelper::createFence(bridge.dld, bridge.device);
 
     this->m_cross = std::move(state);
 }
@@ -590,18 +662,24 @@ ContextWrapper::~ContextWrapper() {
     if (!this->m_cross)
         return;
 
-    // Make sure no transfer still uses the host memory before it is freed. Only our own
-    // fences are waited on, since vkDeviceWaitIdle would race with the game's queues.
+    // Make sure no transfer still uses the host memory or semaphores before they are
+    // destroyed. Only our own fences are waited on, since vkDeviceWaitIdle would race
+    // with the game's queues.
     const auto& instance{this->m_instance.get()};
     auto& cross{*this->m_cross};
     try {
-        for (size_t i = 0; i < cross.downloadFences.size(); i++) {
-            if (cross.downloadPending.at(i))
-                waitAndReset(instance.m_dld, instance.m_device, *cross.downloadFences.at(i));
+        for (auto& slot : cross.downloads) {
+            waitIfPending(instance.m_dld, instance.m_device, *slot.renderFence,
+                slot.renderPending);
+            if (instance.m_bridge)
+                waitIfPending(instance.m_bridge->dld, instance.m_bridge->device,
+                    *slot.bridgeFence, slot.bridgePending);
         }
-        if (cross.bridgeUploadPending && instance.m_bridge)
-            waitAndReset(instance.m_bridge->dld, instance.m_bridge->device,
-                *cross.bridgeUploadFence);
+        for (auto& slot : cross.uploads) {
+            if (instance.m_bridge)
+                waitIfPending(instance.m_bridge->dld, instance.m_bridge->device,
+                    *slot.bridgeFence, slot.bridgePending);
+        }
     } catch (const std::exception& e) {
         LOG(Error) << "Failed to wait for cross-GPU transfers: " << e.what();
     }
@@ -614,10 +692,15 @@ void ContextWrapper::dispatch(
     std::vector<vk::Semaphore> waitSemaphores,
     uint32_t imagesToInsert
 ) {
-    frameStats().tick(true);
+    const auto callStart{std::chrono::steady_clock::now()};
+    const auto tickOnExit = [&callStart]() {
+        frameStats().tick(true, std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - callStart).count());
+    };
     if (this->m_cross) {
         this->dispatchCross(cmdbuf, queue, swapchainImage,
             std::move(waitSemaphores), imagesToInsert);
+        tickOnExit();
         return;
     }
 
@@ -730,6 +813,7 @@ void ContextWrapper::dispatch(
     this->m_remainingImages = imagesToInsert;
     this->m_syncSemaphore.second++;
     this->m_iteration++;
+    tickOnExit();
 }
 
 void ContextWrapper::acquire(
@@ -739,10 +823,15 @@ void ContextWrapper::acquire(
     std::vector<vk::Semaphore> waitSemaphores,
     std::vector<vk::Semaphore> signalSemaphores
 ) {
-    frameStats().tick(false);
+    const auto callStart{std::chrono::steady_clock::now()};
+    const auto tickOnExit = [&callStart]() {
+        frameStats().tick(false, std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - callStart).count());
+    };
     if (this->m_cross) {
         this->acquireCross(cmdbuf, queue, swapchainImage,
             std::move(waitSemaphores), std::move(signalSemaphores));
+        tickOnExit();
         return;
     }
 
@@ -848,6 +937,7 @@ void ContextWrapper::acquire(
     if (this->m_remainingImages > 0) {
         this->m_syncSemaphore.second++;
     }
+    tickOnExit();
 }
 
 void ContextWrapper::dispatchCross(
@@ -861,19 +951,11 @@ void ContextWrapper::dispatchCross(
     const auto& bridge{*instance.m_bridge};
     auto& cross{*this->m_cross};
 
-    // Wait until the previous frames have been copied into the swapchain
-    for (size_t i = 0; i < cross.downloadFences.size(); i++) {
-        if (!cross.downloadPending.at(i))
-            continue;
-        waitAndReset(instance.m_dld, instance.m_device, *cross.downloadFences.at(i));
-        cross.downloadPending.at(i) = false;
-    }
+    auto& slot{cross.uploads.at(cross.uploadIndex)};
+    cross.uploadIndex = (cross.uploadIndex + 1) % UPLOAD_SLOTS;
 
-    // Wait until the previous upload has been read by the frame generation GPU
-    if (cross.bridgeUploadPending) {
-        waitAndReset(bridge.dld, bridge.device, *cross.bridgeUploadFence);
-        cross.bridgeUploadPending = false;
-    }
+    // The frame generation GPU must be done with this slot before it is reused
+    waitIfPending(bridge.dld, bridge.device, *slot.bridgeFence, slot.bridgePending);
 
     // 1. Render GPU: swapchain image -> RGBA8 image -> host memory
     cmdbuf.begin(
@@ -883,7 +965,7 @@ void ContextWrapper::dispatchCross(
         instance.m_dld
     );
     cmdbuf.pipelineBarrier(
-        vk::PipelineStageFlagBits::eTopOfPipe,
+        vk::PipelineStageFlagBits::eTransfer, // Previous copy from the intermediate (WAR)
         vk::PipelineStageFlagBits::eTransfer,
         {}, {}, {},
         {
@@ -896,7 +978,7 @@ void ContextWrapper::dispatchCross(
             ),
             vkhelper::barrier(
                 *cross.uploadImage.first,
-                vk::AccessFlagBits::eNone,
+                vk::AccessFlagBits::eTransferWrite,
                 vk::AccessFlagBits::eTransferWrite,
                 vk::ImageLayout::eUndefined,
                 vk::ImageLayout::eGeneral
@@ -936,7 +1018,7 @@ void ContextWrapper::dispatchCross(
     cmdbuf.copyImageToBuffer(
         *cross.uploadImage.first,
         vk::ImageLayout::eGeneral,
-        *cross.upload.renderBuffer,
+        *slot.buffer.renderBuffer,
         copyRegion(this->m_extent, 0),
         instance.m_dld
     );
@@ -944,7 +1026,7 @@ void ContextWrapper::dispatchCross(
         vk::PipelineStageFlagBits::eTransfer,
         vk::PipelineStageFlagBits::eHost,
         {}, {},
-        { hostReadBarrier(*cross.upload.renderBuffer) },
+        { hostReadBarrier(*slot.buffer.renderBuffer) },
         {},
         instance.m_dld
     );
@@ -954,38 +1036,39 @@ void ContextWrapper::dispatchCross(
         waitSemaphores.size(),
         vk::PipelineStageFlagBits::eTopOfPipe
     };
+    const vk::Semaphore renderDone{*slot.renderDone};
     queue.submit(
         {{
             .waitSemaphoreCount = static_cast<uint32_t>(waitSemaphores.size()),
             .pWaitSemaphores = waitSemaphores.data(),
             .pWaitDstStageMask = waitStages.data(),
             .commandBufferCount = 1,
-            .pCommandBuffers = &cmdbuf
+            .pCommandBuffers = &cmdbuf,
+            .signalSemaphoreCount = 1,
+            .pSignalSemaphores = &renderDone
         }},
-        *cross.uploadFence,
+        nullptr,
         instance.m_dld
     );
-    waitAndReset(instance.m_dld, instance.m_device, *cross.uploadFence);
-    if (this->m_iteration == 119 || this->m_iteration == 120)
-        dumpFrame(cross.upload.memory.get(), this->m_extent,
-            "real-" + std::to_string(this->m_iteration));
+    transferSemaphore(instance.m_dld, instance.m_device, renderDone,
+        bridge.dld, bridge.device, *slot.bridgeWait);
 
     // 2. Frame generation GPU: host memory -> lsfg-vk source image, then start generation
-    const auto& uploadCmdbuf{*cross.uploadCmdbuf};
-    uploadCmdbuf.begin(
+    const auto& bridgeCmdbuf{*slot.bridgeCmdbuf};
+    bridgeCmdbuf.begin(
         {
             .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit
         },
         bridge.dld
     );
-    uploadCmdbuf.pipelineBarrier(
-        vk::PipelineStageFlagBits::eTopOfPipe,
+    bridgeCmdbuf.pipelineBarrier(
+        vk::PipelineStageFlagBits::eTransfer, // Previous upload into this layer (WAW)
         vk::PipelineStageFlagBits::eTransfer,
         {}, {}, {},
         {
             vkhelper::barrier(
                 *this->m_sourceImage.first,
-                vk::AccessFlagBits::eNone,
+                vk::AccessFlagBits::eTransferWrite,
                 vk::AccessFlagBits::eTransferWrite,
                 vk::ImageLayout::eUndefined,
                 vk::ImageLayout::eGeneral,
@@ -994,33 +1077,48 @@ void ContextWrapper::dispatchCross(
         },
         bridge.dld
     );
-    uploadCmdbuf.copyBufferToImage(
-        *cross.upload.bridgeBuffer,
+    bridgeCmdbuf.copyBufferToImage(
+        *slot.buffer.bridgeBuffer,
         *this->m_sourceImage.first,
         vk::ImageLayout::eGeneral,
         copyRegion(this->m_extent, static_cast<uint32_t>(this->m_iteration % 2)),
         bridge.dld
     );
-    uploadCmdbuf.end(bridge.dld);
+    bridgeCmdbuf.end(bridge.dld);
 
+    const vk::Semaphore bridgeWait{*slot.bridgeWait};
+    const vk::PipelineStageFlags bridgeWaitStage{vk::PipelineStageFlagBits::eTransfer};
+    const uint64_t binaryValue{0}; // Ignored for binary semaphores
     const uint64_t nextSyncValue{this->m_syncSemaphore.second + 1};
     const vk::Semaphore syncSemaphore{*this->m_syncSemaphore.first};
     const vk::TimelineSemaphoreSubmitInfo timelineInfo{
+        .waitSemaphoreValueCount = 1,
+        .pWaitSemaphoreValues = &binaryValue,
         .signalSemaphoreValueCount = 1,
         .pSignalSemaphoreValues = &nextSyncValue
     };
     bridge.queue.submit(
         {{
             .pNext = &timelineInfo,
+            .waitSemaphoreCount = 1,
+            .pWaitSemaphores = &bridgeWait,
+            .pWaitDstStageMask = &bridgeWaitStage,
             .commandBufferCount = 1,
-            .pCommandBuffers = &uploadCmdbuf,
+            .pCommandBuffers = &bridgeCmdbuf,
             .signalSemaphoreCount = 1,
             .pSignalSemaphores = &syncSemaphore
         }},
-        *cross.bridgeUploadFence,
+        *slot.bridgeFence,
         bridge.dld
     );
-    cross.bridgeUploadPending = true;
+    slot.bridgePending = true;
+
+    // Debug dump (blocks, only when LSFGVK_DUMP_DIR is set)
+    if ((this->m_iteration == 119 || this->m_iteration == 120) && std::getenv("LSFGVK_DUMP_DIR")) {
+        waitIfPending(bridge.dld, bridge.device, *slot.bridgeFence, slot.bridgePending);
+        dumpFrame(slot.buffer.memory.get(), this->m_extent,
+            "real-" + std::to_string(this->m_iteration));
+    }
 
     // Dispatch lsfg-vk context
     this->m_lsfgvkContext->dispatch(imagesToInsert);
@@ -1042,25 +1140,22 @@ void ContextWrapper::acquireCross(
     const auto& bridge{*instance.m_bridge};
     auto& cross{*this->m_cross};
 
-    const uint32_t index{cross.downloadIndex};
-    cross.downloadIndex = (cross.downloadIndex + 1) % 2;
-    auto& download{cross.download.at(index)};
+    auto& slot{cross.downloads.at(cross.downloadIndex)};
+    cross.downloadIndex = (cross.downloadIndex + 1) % DOWNLOAD_SLOTS;
 
-    // The render GPU must be done reading this host buffer before it is overwritten
-    if (cross.downloadPending.at(index)) {
-        waitAndReset(instance.m_dld, instance.m_device, *cross.downloadFences.at(index));
-        cross.downloadPending.at(index) = false;
-    }
+    // Both GPUs must be done with this slot before it is reused
+    waitIfPending(instance.m_dld, instance.m_device, *slot.renderFence, slot.renderPending);
+    waitIfPending(bridge.dld, bridge.device, *slot.bridgeFence, slot.bridgePending);
 
     // 1. Frame generation GPU: generated image -> host memory
-    const auto& downloadCmdbuf{*cross.downloadCmdbuf};
-    downloadCmdbuf.begin(
+    const auto& bridgeCmdbuf{*slot.bridgeCmdbuf};
+    bridgeCmdbuf.begin(
         {
             .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit
         },
         bridge.dld
     );
-    downloadCmdbuf.pipelineBarrier(
+    bridgeCmdbuf.pipelineBarrier(
         vk::PipelineStageFlagBits::eTopOfPipe,
         vk::PipelineStageFlagBits::eTransfer,
         {}, {}, {},
@@ -1075,34 +1170,44 @@ void ContextWrapper::acquireCross(
         },
         bridge.dld
     );
-    downloadCmdbuf.copyImageToBuffer(
+    bridgeCmdbuf.copyImageToBuffer(
         *this->m_destinationImage.first,
         vk::ImageLayout::eGeneral,
-        *download.bridgeBuffer,
+        *slot.buffer.bridgeBuffer,
         copyRegion(this->m_extent, 0),
         bridge.dld
     );
-    downloadCmdbuf.pipelineBarrier(
+    bridgeCmdbuf.pipelineBarrier(
         vk::PipelineStageFlagBits::eTransfer,
         vk::PipelineStageFlagBits::eHost,
         {}, {},
-        { hostReadBarrier(*download.bridgeBuffer) },
+        { hostReadBarrier(*slot.buffer.bridgeBuffer) },
         {},
         bridge.dld
     );
-    downloadCmdbuf.end(bridge.dld);
+    bridgeCmdbuf.end(bridge.dld);
 
     const vk::Semaphore syncSemaphore{*this->m_syncSemaphore.first};
+    const vk::Semaphore bridgeDone{*slot.bridgeDone};
     const uint64_t waitValue{this->m_syncSemaphore.second + 1};
-    const uint64_t signalValue{this->m_syncSemaphore.second + 2};
     const bool signalNext{this->m_remainingImages > 1};
     const vk::PipelineStageFlags waitStage{vk::PipelineStageFlagBits::eTransfer};
+
+    // Signal the lsfg-vk timeline (destination image read) and the cross-GPU semaphore
+    std::vector<vk::Semaphore> bridgeSignals;
+    std::vector<uint64_t> bridgeSignalValues;
+    if (signalNext) {
+        bridgeSignals.push_back(syncSemaphore);
+        bridgeSignalValues.push_back(this->m_syncSemaphore.second + 2);
+    }
+    bridgeSignals.push_back(bridgeDone);
+    bridgeSignalValues.push_back(0); // Ignored for binary semaphores
 
     const vk::TimelineSemaphoreSubmitInfo timelineInfo{
         .waitSemaphoreValueCount = 1,
         .pWaitSemaphoreValues = &waitValue,
-        .signalSemaphoreValueCount = signalNext ? 1U : 0U,
-        .pSignalSemaphoreValues = &signalValue
+        .signalSemaphoreValueCount = static_cast<uint32_t>(bridgeSignalValues.size()),
+        .pSignalSemaphoreValues = bridgeSignalValues.data()
     };
     bridge.queue.submit(
         {{
@@ -1111,21 +1216,26 @@ void ContextWrapper::acquireCross(
             .pWaitSemaphores = &syncSemaphore,
             .pWaitDstStageMask = &waitStage,
             .commandBufferCount = 1,
-            .pCommandBuffers = &downloadCmdbuf,
-            .signalSemaphoreCount = signalNext ? 1U : 0U,
-            .pSignalSemaphores = signalNext ? &syncSemaphore : nullptr
+            .pCommandBuffers = &bridgeCmdbuf,
+            .signalSemaphoreCount = static_cast<uint32_t>(bridgeSignals.size()),
+            .pSignalSemaphores = bridgeSignals.data()
         }},
-        *cross.bridgeDownloadFence,
+        *slot.bridgeFence,
         bridge.dld
     );
+    slot.bridgePending = true;
+    transferSemaphore(bridge.dld, bridge.device, bridgeDone,
+        instance.m_dld, instance.m_device, *slot.renderWait);
 
-    // Acquire next frame from lsfg-vk context (lets the next generation overlap the transfer)
+    // Acquire next frame from lsfg-vk context
     this->m_lsfgvkContext->acquire();
 
-    waitAndReset(bridge.dld, bridge.device, *cross.bridgeDownloadFence);
-    if (this->m_iteration == 121) // Generated between real frames 119 and 120
-        dumpFrame(download.memory.get(), this->m_extent,
+    // Debug dump (blocks, only when LSFGVK_DUMP_DIR is set)
+    if (this->m_iteration == 121 && std::getenv("LSFGVK_DUMP_DIR")) {
+        waitIfPending(bridge.dld, bridge.device, *slot.bridgeFence, slot.bridgePending);
+        dumpFrame(slot.buffer.memory.get(), this->m_extent,
             "generated-120-" + std::to_string(this->m_remainingImages));
+    }
 
     // 2. Render GPU: host memory -> RGBA8 image -> swapchain image
     cmdbuf.begin(
@@ -1135,13 +1245,13 @@ void ContextWrapper::acquireCross(
         instance.m_dld
     );
     cmdbuf.pipelineBarrier(
-        vk::PipelineStageFlagBits::eTransfer, // Previous blit from this image (WAR)
+        vk::PipelineStageFlagBits::eTransfer, // Previous blit from the intermediate (WAR)
         vk::PipelineStageFlagBits::eTransfer,
         {}, {}, {},
         {
             vkhelper::barrier(
                 *cross.downloadImage.first,
-                vk::AccessFlagBits::eNone,
+                vk::AccessFlagBits::eTransferWrite,
                 vk::AccessFlagBits::eTransferWrite,
                 vk::ImageLayout::eUndefined,
                 vk::ImageLayout::eGeneral
@@ -1150,7 +1260,7 @@ void ContextWrapper::acquireCross(
         instance.m_dld
     );
     cmdbuf.copyBufferToImage(
-        *download.renderBuffer,
+        *slot.buffer.renderBuffer,
         *cross.downloadImage.first,
         vk::ImageLayout::eGeneral,
         copyRegion(this->m_extent, 0),
@@ -1202,10 +1312,14 @@ void ContextWrapper::acquireCross(
     );
     cmdbuf.end(instance.m_dld);
 
-    const std::vector<vk::PipelineStageFlags> waitStages{
+    // Wait for the swapchain image (game semaphores) and for the download (cross-GPU)
+    std::vector<vk::PipelineStageFlags> waitStages{
         waitSemaphores.size(),
         vk::PipelineStageFlagBits::eTopOfPipe
     };
+    waitSemaphores.push_back(*slot.renderWait);
+    waitStages.push_back(vk::PipelineStageFlagBits::eTransfer);
+
     queue.submit(
         {{
             .waitSemaphoreCount = static_cast<uint32_t>(waitSemaphores.size()),
@@ -1216,10 +1330,10 @@ void ContextWrapper::acquireCross(
             .signalSemaphoreCount = static_cast<uint32_t>(signalSemaphores.size()),
             .pSignalSemaphores = signalSemaphores.data()
         }},
-        *cross.downloadFences.at(index),
+        *slot.renderFence,
         instance.m_dld
     );
-    cross.downloadPending.at(index) = true;
+    slot.renderPending = true;
 
     // Update state
     this->m_remainingImages--;

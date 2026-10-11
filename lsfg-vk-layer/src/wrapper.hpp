@@ -161,24 +161,41 @@ namespace lsfgvk::layer {
 
         // Cross-GPU mode state. In this mode m_syncSemaphore, m_sourceImage and
         // m_destinationImage live on the bridge device (frame generation GPU).
-        struct CrossState {
-            HostBuffer upload; // render GPU -> frame generation GPU
-            std::array<HostBuffer, 2> download; // frame generation GPU -> render GPU
-            uint32_t downloadIndex{0};
+        //
+        // The GPUs synchronise with each other through binary semaphores exported
+        // as SYNC_FD on one device and imported (temporarily) on the other, so the
+        // present thread never waits for a transfer. Host buffers are used in rings,
+        // a fence is only waited on if a slot is reused before its transfer finished.
+        static constexpr size_t UPLOAD_SLOTS{3};
+        static constexpr size_t DOWNLOAD_SLOTS{8};
 
-            // Render device resources
+        struct UploadSlot {
+            HostBuffer buffer; // render GPU -> frame generation GPU
+            vk::UniqueSemaphore renderDone; // render device, exported as SYNC_FD
+            vk::UniqueSemaphore bridgeWait; // bridge device, imported SYNC_FD
+            vk::UniqueCommandBuffer bridgeCmdbuf;
+            vk::UniqueFence bridgeFence;
+            bool bridgePending{false};
+        };
+        struct DownloadSlot {
+            HostBuffer buffer; // frame generation GPU -> render GPU
+            vk::UniqueSemaphore bridgeDone; // bridge device, exported as SYNC_FD
+            vk::UniqueSemaphore renderWait; // render device, imported SYNC_FD
+            vk::UniqueCommandBuffer bridgeCmdbuf;
+            vk::UniqueFence bridgeFence;
+            bool bridgePending{false};
+            vk::UniqueFence renderFence;
+            bool renderPending{false};
+        };
+        struct CrossState {
+            std::array<UploadSlot, UPLOAD_SLOTS> uploads;
+            std::array<DownloadSlot, DOWNLOAD_SLOTS> downloads;
+            size_t uploadIndex{0};
+            size_t downloadIndex{0};
+
+            // Render device intermediates (format conversion via blit)
             std::pair<vk::UniqueImage, vk::UniqueDeviceMemory> uploadImage;
             std::pair<vk::UniqueImage, vk::UniqueDeviceMemory> downloadImage;
-            vk::UniqueFence uploadFence;
-            std::array<vk::UniqueFence, 2> downloadFences;
-            std::array<bool, 2> downloadPending{false, false};
-
-            // Bridge device resources
-            vk::UniqueCommandBuffer uploadCmdbuf;
-            vk::UniqueCommandBuffer downloadCmdbuf;
-            vk::UniqueFence bridgeUploadFence;
-            vk::UniqueFence bridgeDownloadFence;
-            bool bridgeUploadPending{false};
         };
         std::unique_ptr<CrossState> m_cross;
 
